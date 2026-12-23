@@ -21,6 +21,9 @@ The subagent has no task tool, so it cannot delegate again.
 import os
 import re
 import subprocess
+import json
+import time
+from types import SimpleNamespace
 from pathlib import Path
 
 try:
@@ -32,16 +35,33 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
 from dotenv import load_dotenv
+from openai import APIConnectionError, APITimeoutError, OpenAI
 
 load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+client = OpenAI(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.environ["OPENAI_BASE_URL"],
+)
+MODEL = os.environ["OPENAI_MODEL"]
+
+
+def create_chat_completion(**kwargs):
+    kwargs.setdefault("timeout", 30)
+    for attempt in range(3):
+        try:
+            return client.chat.completions.create(**kwargs)
+        except (APIConnectionError, APITimeoutError) as exc:
+            if attempt == 2:
+                raise
+            delay = 1 * (2 ** attempt)
+            print(
+                f"\033[33m[API] connection issue "
+                f"(retry {attempt + 1}/2 in {delay}s): {exc}\033[0m"
+            )
+            time.sleep(delay)
 
 ENVIRONMENT_PROMPT = (
     "Windows: the bash tool runs through cmd.exe; use cmd.exe syntax, not Unix "
@@ -122,16 +142,26 @@ def run_glob(pattern: str) -> str:
 
 
 BASE_TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
-    {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
-    {"name": "glob", "description": "Find files matching a glob pattern; ** matches recursively.",
-     "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+    {"type": "function", "function": {
+        "name": "bash", "description": "Run a shell command.",
+        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+    }},
+    {"type": "function", "function": {
+        "name": "read_file", "description": "Read file contents.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
+    }},
+    {"type": "function", "function": {
+        "name": "write_file", "description": "Write content to a file.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+    }},
+    {"type": "function", "function": {
+        "name": "edit_file", "description": "Replace exact text in a file once.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
+    }},
+    {"type": "function", "function": {
+        "name": "glob", "description": "Find files matching a glob pattern; ** matches recursively.",
+        "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]},
+    }},
 ]
 
 BASE_HANDLERS = {
@@ -221,16 +251,7 @@ def context_inject_hook(query: str):
 
 def summary_hook(messages: list):
     """Stop: print the number of tool results in this message list."""
-    tool_count = sum(
-        1
-        for message in messages
-        for block in (
-            message.get("content")
-            if isinstance(message.get("content"), list)
-            else []
-        )
-        if isinstance(block, dict) and block.get("type") == "tool_result"
-    )
+    tool_count = sum(1 for message in messages if message.get("role") == "tool")
     print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
     return None
 
@@ -264,13 +285,7 @@ SUB_HANDLERS = dict(BASE_HANDLERS)
 
 
 def extract_text(content) -> str:
-    if not isinstance(content, list):
-        return str(content)
-    return "\n".join(
-        getattr(block, "text", "")
-        for block in content
-        if getattr(block, "type", None) == "text"
-    )
+    return str(content or "")
 
 
 def run_subagent(prompt: str) -> str:
@@ -278,48 +293,86 @@ def run_subagent(prompt: str) -> str:
     messages = [{"role": "user", "content": prompt}]
 
     for _ in range(30):
-        response = client.messages.create(
-            model=MODEL,
-            system=SUB_SYSTEM,
-            messages=messages,
-            tools=SUB_TOOLS,
-            max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
+        try:
+            response = create_chat_completion(
+                model=MODEL,
+                messages=[{"role": "system", "content": SUB_SYSTEM}] + messages,
+                tools=SUB_TOOLS,
+                max_tokens=8000,
+            )
+        except (APIConnectionError, APITimeoutError) as exc:
+            print(f"\033[31m[Subagent API error] {exc}\033[0m")
+            print(
+                f"\033[31m[Subagent API debug] base_url={client.base_url}, "
+                f"proxy={os.getenv('HTTPS_PROXY') or os.getenv('HTTP_PROXY') or 'none'}, "
+                f"cause={exc.__cause__ or exc.__context__ or 'none'}\033[0m"
+            )
+            return "Subagent API request failed after retries. Check network and API configuration."
+        message = response.choices[0].message
+        tool_calls = message.tool_calls or []
 
-        tool_calls = [
-            block for block in response.content if block.type == "tool_use"
-        ]
+        assistant_message = {
+            "role": "assistant",
+            "content": message.content,
+        }
+        if tool_calls:
+            assistant_message["tool_calls"] = [
+                {
+                    "id": tool_call.id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_call.function.name,
+                        "arguments": tool_call.function.arguments,
+                    },
+                }
+                for tool_call in tool_calls
+            ]
+        messages.append(assistant_message)
+
         if not tool_calls:
             force = trigger_hooks("Stop", messages)
             if force:
                 messages.append({"role": "user", "content": force})
                 continue
             print("\033[35m[Subagent done]\033[0m")
-            return extract_text(response.content) or "(no summary)"
+            return extract_text(message.content) or "(no summary)"
 
-        results = []
-        for block in tool_calls:
+        for tool_call in tool_calls:
+            name = tool_call.function.name
+            try:
+                arguments = json.loads(tool_call.function.arguments)
+            except json.JSONDecodeError as e:
+                output = f"Error: invalid tool arguments: {e}"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": output,
+                })
+                continue
+
+            block = SimpleNamespace(name=name, input=arguments, id=tool_call.id)
             output = execute_tool(block, SUB_HANDLERS)
             print(f"  \033[90m[sub] {block.name}: {output[:100]}\033[0m")
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": block.id,
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
                 "content": output,
             })
-        messages.append({"role": "user", "content": results})
 
     print("\033[35m[Subagent stopped]\033[0m")
     return "Subagent stopped after 30 turns without a final answer."
 
 
 TASK_TOOL = {
-    "name": "task",
-    "description": "Run a subagent with fresh conversation context and return its final text.",
-    "input_schema": {
-        "type": "object",
-        "properties": {"prompt": {"type": "string", "minLength": 1}},
-        "required": ["prompt"],
+    "type": "function",
+    "function": {
+        "name": "task",
+        "description": "Run a subagent with fresh conversation context and return its final text.",
+        "parameters": {
+            "type": "object",
+            "properties": {"prompt": {"type": "string", "minLength": 1}},
+            "required": ["prompt"],
+        },
     },
 }
 
@@ -331,18 +384,43 @@ TOOL_HANDLERS = {**BASE_HANDLERS, "task": run_subagent}
 
 def agent_loop(messages: list):
     while True:
-        response = client.messages.create(
-            model=MODEL,
-            system=SYSTEM,
-            messages=messages,
-            tools=TOOLS,
-            max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
+        try:
+            response = create_chat_completion(
+                model=MODEL,
+                messages=[{"role": "system", "content": SYSTEM}] + messages,
+                tools=TOOLS,
+                max_tokens=8000,
+            )
+        except (APIConnectionError, APITimeoutError) as exc:
+            print(f"\033[31m[API error] {exc}\033[0m")
+            print(
+                f"\033[31m[API debug] base_url={client.base_url}, "
+                f"proxy={os.getenv('HTTPS_PROXY') or os.getenv('HTTP_PROXY') or 'none'}, "
+                f"cause={exc.__cause__ or exc.__context__ or 'none'}\033[0m"
+            )
+            print("Check OPENAI_BASE_URL, OPENAI_API_KEY, network, DNS, and proxy settings.")
+            return
+        message = response.choices[0].message
+        tool_calls = message.tool_calls or []
 
-        tool_calls = [
-            block for block in response.content if block.type == "tool_use"
-        ]
+        assistant_message = {
+            "role": "assistant",
+            "content": message.content,
+        }
+        if tool_calls:
+            assistant_message["tool_calls"] = [
+                {
+                    "id": tool_call.id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_call.function.name,
+                        "arguments": tool_call.function.arguments,
+                    },
+                }
+                for tool_call in tool_calls
+            ]
+        messages.append(assistant_message)
+
         if not tool_calls:
             force = trigger_hooks("Stop", messages)
             if force:
@@ -350,15 +428,25 @@ def agent_loop(messages: list):
                 continue
             return
 
-        results = []
-        for block in tool_calls:
+        for tool_call in tool_calls:
+            name = tool_call.function.name
+            try:
+                arguments = json.loads(tool_call.function.arguments)
+            except json.JSONDecodeError as e:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": f"Error: invalid tool arguments: {e}",
+                })
+                continue
+
+            block = SimpleNamespace(name=name, input=arguments, id=tool_call.id)
             output = execute_tool(block, TOOL_HANDLERS)
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": block.id,
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
                 "content": output,
             })
-        messages.append({"role": "user", "content": results})
 
 
 if __name__ == "__main__":
@@ -379,7 +467,5 @@ if __name__ == "__main__":
         trigger_hooks("UserPromptSubmit", query)
         history.append({"role": "user", "content": query})
         agent_loop(history)
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text":
-                print(block.text)
+        print(history[-1]["content"] or "")
         print()

@@ -31,6 +31,7 @@ Usage:
 
 import os
 import subprocess
+import json
 
 try:
     import readline
@@ -42,16 +43,22 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
 from dotenv import load_dotenv
+from openai import OpenAI
 
 load_dotenv(override=True)
 
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+#if os.getenv("ANTHROPIC_BASE_URL"):
+#    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+#client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+#MODEL = os.environ["MODEL_ID"]
+
+client = OpenAI(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.environ["OPENAI_BASE_URL"],
+)
+MODEL = os.environ["OPENAI_MODEL"]
 
 ENVIRONMENT_PROMPT = (
     "Windows: the bash tool runs through cmd.exe; use cmd.exe syntax, not Unix "
@@ -66,12 +73,15 @@ SYSTEM = (
 
 # -- Tool definition: just bash --
 TOOLS = [{
-    "name": "bash",
-    "description": "Run a shell command.",
-    "input_schema": {
-        "type": "object",
-        "properties": {"command": {"type": "string"}},
-        "required": ["command"],
+    "type": "function",
+    "function": {
+        "name": "bash",
+        "description": "Run a shell command.",
+        "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
     },
 }]
 
@@ -94,36 +104,53 @@ def run_bash(command: str) -> str:
 
 # -- The core pattern: a while loop that calls tools until the model stops --
 def agent_loop(messages: list):
+    i = 0
     while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
+        i += 1
+        print(f"{i} req {messages}..req_end\n")
+        response = client.chat.completions.create(
+            model=MODEL,  messages=messages,
             tools=TOOLS, max_tokens=8000,
         )
 
-        # Append assistant turn
-        messages.append({"role": "assistant", "content": response.content})
+        message = response.choices[0].message
+        print(f"\033[32m {i} res  {message.role}:\033[0m {message.content[:200]}--{message}..res_end\n")
+        tool_calls = message.tool_calls or []
 
-        # If the model didn't call a tool, we're done
-        tool_calls = [
-            block for block in response.content if block.type == "tool_use"
-        ]
+        assistant_message = {
+            "role": "assistant",
+            "content": message.content,
+        }
+        if tool_calls:
+            assistant_message["tool_calls"] = [
+                {
+                    "id": tool_call.id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_call.function.name,
+                        "arguments": tool_call.function.arguments,
+                    },
+                }
+                for tool_call in tool_calls
+            ]
+        messages.append(assistant_message)
+
         if not tool_calls:
             return
 
-        # Execute each tool call, collect results
-        results = []
-        for block in tool_calls:
-            print(f"\033[33m$ {block.input['command']}\033[0m")
-            output = run_bash(block.input["command"])
+        for tool_call in tool_calls:
+            if tool_call.function.name != "bash":
+                continue
+            arguments = json.loads(tool_call.function.arguments)
+            command = arguments["command"]
+            print(f"\033[33m$ before run, {command}\033[0m")
+            output = run_bash(command)
             print(output[:200])
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": block.id,
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
                 "content": output,
             })
-
-        # Feed tool results back, loop continues
-        messages.append({"role": "user", "content": results})
 
 
 # -- Entry point --
@@ -145,9 +172,5 @@ if __name__ == "__main__":
         history.append({"role": "user", "content": query})
         agent_loop(history)
         # Print the model's final text response
-        response_content = history[-1]["content"]
-        if isinstance(response_content, list):
-            for block in response_content:
-                if getattr(block, "type", None) == "text":
-                    print(block.text)
+        print(history[-1]["content"] or "")
         print()
