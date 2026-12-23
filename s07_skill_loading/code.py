@@ -44,6 +44,8 @@ load_dotenv(override=True)
 
 WORKDIR = Path.cwd()
 SKILLS_DIR = WORKDIR / "skills"
+if not SKILLS_DIR.exists():
+    SKILLS_DIR = WORKDIR.parent / "skills"
 client = OpenAI(
     api_key=os.environ["OPENAI_API_KEY"],
     base_url=os.environ["OPENAI_BASE_URL"],
